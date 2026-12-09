@@ -65,6 +65,7 @@ class BridgeNode(Node):
         self.last_ros_time = self.activation_stamp
         self.move_frames = deque(maxlen=32)
         self.moving = False
+        self.awaiting_gap_reactivation = False
         self.pending_move = None
         self.motion_floor = self.last_move_stamp = 0
         self.feedback = None
@@ -110,7 +111,14 @@ class BridgeNode(Node):
             self.gate.reset_feedback_clock()
             self.last_ros_time = ros_now
         self.last_ros_time = max(self.last_ros_time, ros_now)
-        if self.gate.state is State.RUNNING and not self.inputs_ready():
+        # A soft input pause must not hide a subsequent joint-feedback fault.
+        # Initial READY (before any activation) still permits startup without feedback.
+        monitoring_feedback = (self.gate.state is State.RUNNING
+                               or (self.gate.state is State.READY
+                                   and self.awaiting_gap_reactivation))
+        if monitoring_feedback and not self.gate.feedback_ready:
+            self.gate.stop('JOINT_FEEDBACK_TIMEOUT')
+        elif self.gate.state is State.RUNNING and not self.inputs_ready():
             reason = 'COMMAND_INPUT_TIMEOUT' if time.monotonic() < self.hand_deadline else 'HAND_INPUT_TIMEOUT'
             self.input_gap(reason, ros_now)
         self.gate.poll()
@@ -124,6 +132,7 @@ class BridgeNode(Node):
         if self.gate.state is State.RUNNING:
             self.activation_stamp = max(self.activation_stamp, ros_now)  # older activation events cannot resume
             self.gate.deactivate()
+            self.awaiting_gap_reactivation = True
             self.get_logger().warn(f'{reason}: arm held, waiting for a new activation')
             self.safety.publish_status()
 
@@ -182,9 +191,11 @@ class BridgeNode(Node):
             self.pause(stamp)
             if self.gate.state is State.RUNNING:
                 self.activation_stamp = stamp
+                self.awaiting_gap_reactivation = False
         self.safety.publish_status()
 
     def after_reset(self):
+        self.awaiting_gap_reactivation = False
         self.activation_stamp = self.get_clock().now().nanoseconds
         self.motion_floor = self.last_move_stamp = 0
         self.pending_move = None

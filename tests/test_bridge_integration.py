@@ -198,6 +198,37 @@ class BridgeIntegrationTest(unittest.TestCase):
         self.wait_for(lambda: len(self.trajectories) == 2)
         self.assert_gap_holds_then_new_activation_resumes(old_activation)
 
+    def test_feedback_loss_after_input_gap_requires_reset(self):
+        self.activate_and_move()
+        self.wait_for(lambda: self.bridge.gate.state.value == 'READY',
+                      lambda: self.feed(camera=False))
+        self.assertIsNone(self.bridge.gate.fault)
+        self.assertTrue(self.bridge.awaiting_gap_reactivation)
+
+        # Once the hand/command link recovers, loss of joint feedback must
+        # still latch a STOP instead of allowing shaka-only recovery.
+        self.wait_for(lambda: self.bridge.gate.state.value == 'STOPPED',
+                      lambda: self.feed(joints=False))
+        self.assertEqual(self.bridge.gate.fault.reason, 'JOINT_FEEDBACK_TIMEOUT')
+        self.assertFalse(self.call(self.reset))
+        self.wait_for(self.bridge.halt_confirmed, self.feed)
+        self.activation_pub.publish(Header(stamp=self.stamp()))
+        self.feed(HandState.MODE_MOVE, hold=False)
+        self.assertEqual(self.bridge.gate.state.value, 'STOPPED')
+
+        self.assertTrue(self.call(self.reset))
+        self.assertFalse(self.bridge.awaiting_gap_reactivation)
+        self.feed()
+        self.activate_and_move()
+
+    def test_simultaneous_input_and_feedback_loss_latches_feedback_fault(self):
+        self.activate_and_move()
+        # Let both monotonic deadlines expire without running callbacks.
+        time.sleep(0.25)
+        self.bridge.poll_safety()
+        self.assertEqual(self.bridge.gate.state.value, 'STOPPED')
+        self.assertEqual(self.bridge.gate.fault.reason, 'JOINT_FEEDBACK_TIMEOUT')
+
     def test_stop_reset_and_new_activation_reject_queued_events(self):
         self.activate_and_move()
         old_activation = self.stamp()
